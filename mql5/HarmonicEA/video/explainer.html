@@ -1,0 +1,433 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>HarmonicEA explainer</title>
+<style>
+  html, body { margin: 0; background: #0b1220; }
+  canvas { display: block; }
+</style>
+</head>
+<body>
+<canvas id="c" width="1280" height="720"></canvas>
+<script>
+// Deterministic animation: render(t) draws the frame at time t (seconds).
+// Open the page directly to watch it play in real time.
+const cv = document.getElementById('c');
+const g = cv.getContext('2d');
+const W = 1280, H = 720;
+const COL = {
+  bg: '#0b1220', panel: '#121b2e', grid: '#1e293b', text: '#e5e7eb', muted: '#94a3b8',
+  teal: '#2dd4bf', green: '#22c55e', red: '#ef4444', gold: '#f59e0b', purple: '#a78bfa', blue: '#60a5fa'
+};
+const DURATION = 66;
+
+const clamp = (v, a = 0, b = 1) => Math.max(a, Math.min(b, v));
+const seg = (t, a, b) => clamp((t - a) / (b - a));
+const ease = x => x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+const lerp = (a, b, s) => a + (b - a) * s;
+
+function text(s, x, y, size = 24, color = COL.text, align = 'left', weight = '500') {
+  g.font = `${weight} ${size}px "Segoe UI", "Helvetica Neue", Arial, sans-serif`;
+  g.fillStyle = color; g.textAlign = align; g.textBaseline = 'middle';
+  g.fillText(s, x, y);
+}
+function rrect(x, y, w, h, r, fill, stroke) {
+  g.beginPath(); g.roundRect(x, y, w, h, r);
+  if (fill) { g.fillStyle = fill; g.fill(); }
+  if (stroke) { g.strokeStyle = stroke; g.lineWidth = 2; g.stroke(); }
+}
+function line(x1, y1, x2, y2, color, w = 2, dash = []) {
+  g.beginPath(); g.setLineDash(dash); g.moveTo(x1, y1); g.lineTo(x2, y2);
+  g.strokeStyle = color; g.lineWidth = w; g.stroke(); g.setLineDash([]);
+}
+function tick(x, y, s, color = COL.green) {
+  g.save(); g.globalAlpha *= s;
+  g.beginPath(); g.arc(x, y, 13, 0, Math.PI * 2); g.fillStyle = color; g.fill();
+  g.beginPath(); g.moveTo(x - 6, y); g.lineTo(x - 1, y + 5); g.lineTo(x + 7, y - 5);
+  g.strokeStyle = '#0b1220'; g.lineWidth = 3; g.stroke(); g.restore();
+}
+function header(step, title, sub) {
+  text(step, 60, 50, 18, COL.teal, 'left', '700');
+  text(title, 60, 82, 32, COL.text, 'left', '700');
+  if (sub) text(sub, 60, 114, 18, COL.muted);
+}
+function sceneAlpha(t, a, b) { return Math.min(seg(t, a, a + 0.6), 1 - seg(t, b - 0.6, b)); }
+
+// ---------- D1/H4 harmonic chart (bullish Gartley) ----------
+const CH = { x0: 70, x1: 960, y0: 150, y1: 640, p0: 10, p1: 90 };
+const py = p => CH.y1 - (p - CH.p0) / (CH.p1 - CH.p0) * (CH.y1 - CH.y0);
+const px = f => CH.x0 + f * (CH.x1 - CH.x0);
+const PIV = [ {n:'X', f:0.06, p:20}, {n:'A', f:0.28, p:80}, {n:'B', f:0.46, p:42.9},
+              {n:'C', f:0.62, p:65.8}, {n:'D', f:0.82, p:33.0} ];
+const PRZ = { lo: 31.0, hi: 35.0 };
+function pathPrice(f) {
+  if (f <= PIV[0].f) return lerp(35, PIV[0].p, f / PIV[0].f);
+  for (let i = 0; i < PIV.length - 1; i++) {
+    const a = PIV[i], b = PIV[i + 1];
+    if (f <= b.f) {
+      const s = (f - a.f) / (b.f - a.f);
+      const noise = Math.sin(s * Math.PI) * (2.2 * Math.sin(f * 173) + 1.6 * Math.sin(f * 61));
+      return lerp(a.p, b.p, s) + noise;
+    }
+  }
+  return PIV[4].p + (f - PIV[4].f) * 60;
+}
+function drawGrid() {
+  rrect(CH.x0 - 20, CH.y0 - 20, CH.x1 - CH.x0 + 40, CH.y1 - CH.y0 + 40, 14, COL.panel);
+  for (let p = 20; p <= 80; p += 10) line(CH.x0, py(p), CH.x1, py(p), COL.grid, 1);
+}
+function drawPattern(reveal, labels, showD) {
+  // price line up to reveal (fraction of x)
+  g.beginPath();
+  for (let f = 0; f <= reveal; f += 0.002) {
+    const x = px(f), y = py(pathPrice(f));
+    f === 0 ? g.moveTo(x, y) : g.lineTo(x, y);
+  }
+  g.strokeStyle = COL.blue; g.lineWidth = 2.5; g.stroke();
+  // XABC legs
+  const legs = showD ? 4 : 3;
+  for (let i = 0; i < legs; i++) {
+    const a = PIV[i], b = PIV[i + 1];
+    const s = clamp((reveal - a.f) / (b.f - a.f));
+    if (s <= 0) continue;
+    const dashed = i === 3 && reveal < b.f + 0.001;
+    line(px(a.f), py(a.p), px(lerp(a.f, b.f, s)), py(lerp(a.p, b.p, s)), COL.teal, 3, dashed ? [8, 6] : []);
+  }
+  if (labels) {
+    PIV.forEach((p, i) => {
+      if (i === 4 && !showD) return;
+      const a = clamp((reveal - p.f) * 30);
+      if (a <= 0) return;
+      g.save(); g.globalAlpha *= a;
+      const up = (i % 2 === 1);
+      g.beginPath(); g.arc(px(p.f), py(p.p), 6, 0, Math.PI * 2); g.fillStyle = COL.teal; g.fill();
+      text(p.n, px(p.f), py(p.p) + (up ? -24 : 26), 22, COL.text, 'center', '700');
+      g.restore();
+    });
+  }
+}
+function drawPRZ(a, label = true) {
+  if (a <= 0) return;
+  g.save(); g.globalAlpha *= a;
+  const y1 = py(PRZ.hi), y2 = py(PRZ.lo);
+  g.fillStyle = 'rgba(167,139,250,0.22)'; g.fillRect(px(0.70), y1, px(1) - px(0.70), y2 - y1);
+  line(px(0.70), y1, px(1), y1, COL.purple, 2); line(px(0.70), y2, px(1), y2, COL.purple, 2);
+  if (label) text('PRZ', px(0.72), (y1 + y2) / 2, 20, COL.purple, 'left', '700');
+  g.restore();
+}
+
+// ---------- scenes ----------
+function sceneTitle(t) {
+  const a = sceneAlpha(t, 0, 5.5);
+  g.save(); g.globalAlpha = a;
+  const s = ease(seg(t, 0.2, 1.4));
+  text('HarmonicEA', W / 2, 270 - (1 - s) * 30, 76, COL.text, 'center', '800');
+  text('How the Expert Advisor works', W / 2, 345, 30, COL.teal, 'center', '600');
+  const pairs = ['NASDAQ', 'EURUSD', 'GBPUSD', 'GBPJPY'];
+  pairs.forEach((p, i) => {
+    const k = ease(seg(t, 1.6 + i * 0.35, 2.3 + i * 0.35));
+    g.save(); g.globalAlpha *= k;
+    rrect(W / 2 - 330 + i * 170, 420 + (1 - k) * 20, 150, 52, 26, COL.panel, COL.teal);
+    text(p, W / 2 - 255 + i * 170, 446 + (1 - k) * 20, 20, COL.text, 'center', '700');
+    g.restore();
+  });
+  text('Analysis on D1 + H4  ·  Entries on H1  ·  Prop-firm risk rules', W / 2, 540, 20, COL.muted, 'center');
+  g.restore();
+}
+
+function sceneClock(t) {
+  const a = sceneAlpha(t, 5, 12.5);
+  g.save(); g.globalAlpha = a;
+  header('STEP 1', 'Every weekday at 08:00 UK time the analysis runs', 'Once a day. Only setups found in this run can trade.');
+  // clock
+  const cx = 300, cy = 400, r = 150;
+  g.beginPath(); g.arc(cx, cy, r, 0, Math.PI * 2); g.fillStyle = COL.panel; g.fill();
+  g.strokeStyle = COL.teal; g.lineWidth = 4; g.stroke();
+  for (let i = 0; i < 12; i++) {
+    const an = i / 12 * Math.PI * 2;
+    line(cx + Math.sin(an) * (r - 18), cy - Math.cos(an) * (r - 18), cx + Math.sin(an) * (r - 6), cy - Math.cos(an) * (r - 6), COL.muted, 3);
+  }
+  const k = ease(seg(t, 5.5, 8));
+  const minutes = lerp(7 * 60 + 30, 8 * 60, k);
+  const hA = (minutes / 60 % 12) / 12 * Math.PI * 2, mA = (minutes % 60) / 60 * Math.PI * 2;
+  line(cx, cy, cx + Math.sin(hA) * 80, cy - Math.cos(hA) * 80, COL.text, 7);
+  line(cx, cy, cx + Math.sin(mA) * 120, cy - Math.cos(mA) * 120, COL.teal, 4);
+  const hh = Math.floor(minutes / 60), mm = Math.floor(minutes % 60);
+  text(`${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')} UK`, cx, cy + r + 40, 30, COL.text, 'center', '700');
+  // scanning list
+  const syms = ['NASDAQ', 'EURUSD', 'GBPUSD', 'GBPJPY'];
+  text('Scanning D1 and H4', 600, 220, 24, COL.muted, 'left', '600');
+  syms.forEach((s, i) => {
+    const st = 8.2 + i * 0.8;
+    const p = seg(t, st, st + 0.7);
+    const y = 280 + i * 85;
+    rrect(600, y - 30, 600, 62, 12, COL.panel);
+    text(s, 625, y, 24, COL.text, 'left', '700');
+    text('D1', 820, y, 18, COL.muted); text('H4', 870, y, 18, COL.muted);
+    rrect(920, y - 6, 220, 12, 6, COL.grid);
+    rrect(920, y - 6, 220 * p, 12, 6, COL.teal);
+    tick(1170, y, seg(t, st + 0.7, st + 0.9));
+  });
+  g.restore();
+}
+
+function sceneHarmonic(t) {
+  const a = sceneAlpha(t, 12, 24.5);
+  g.save(); g.globalAlpha = a;
+  header('STEP 2', 'Find a harmonic pattern and project the PRZ', 'X-A-B-C are confirmed swings. Fibonacci ratios project where D should land.');
+  drawGrid();
+  const reveal = lerp(0, PIV[3].f + 0.06, ease(seg(t, 12.8, 18)));
+  drawPattern(reveal, true, false);
+  // ratio tags
+  const tag = (s, x, y, k) => { if (k <= 0) return; g.save(); g.globalAlpha *= k;
+    rrect(x - 75, y - 16, 150, 32, 8, '#0f172a', COL.teal); text(s, x, y, 16, COL.teal, 'center', '700'); g.restore(); };
+  tag('AB/XA 0.618', px(0.40), py(68), seg(t, 15.6, 16.2));
+  tag('BC/AB 0.618', px(0.55), py(40), seg(t, 17.0, 17.6));
+  // projections
+  const pr = ease(seg(t, 18.2, 20.5));
+  if (pr > 0) {
+    line(px(PIV[1].f), py(PIV[1].p), lerp(px(PIV[1].f), px(0.84), pr), lerp(py(PIV[1].p), py(33), pr), COL.gold, 2, [6, 6]);
+    line(px(PIV[3].f), py(PIV[3].p), lerp(px(PIV[3].f), px(0.84), pr), lerp(py(PIV[3].p), py(33), pr), COL.gold, 2, [6, 6]);
+    tag('AD/XA 0.786', px(0.66), py(46), seg(t, 19.5, 20.2));
+    tag('CD/BC 1.27-1.618', px(0.88), py(47), seg(t, 20.0, 20.7));
+  }
+  drawPRZ(seg(t, 20.8, 21.8));
+  // pattern list
+  const list = ['Gartley', 'Bat', 'Butterfly', 'Shark', 'Cypher', 'Crab'];
+  rrect(1000, 150, 240, 340, 14, COL.panel);
+  text('Patterns', 1025, 185, 20, COL.muted, 'left', '700');
+  list.forEach((n, i) => {
+    const y = 230 + i * 44, crab = n === 'Crab';
+    text(n, 1025, y, 22, crab ? '#475569' : (n === 'Gartley' ? COL.teal : COL.text), 'left', n === 'Gartley' ? '700' : '500');
+    if (crab) { line(1022, y, 1085, y, COL.red, 2); text('excluded', 1100, y, 16, COL.red); }
+    else if (n === 'Gartley') text('found', 1140, y, 16, COL.teal, 'left', '700');
+  });
+  g.restore();
+}
+
+function volumeProfile(k) {
+  // horizontal histogram on the right of the chart, peak (POC) at ~33
+  const x = CH.x1 - 10;
+  for (let p = 12; p <= 86; p += 2.2) {
+    const v = Math.exp(-Math.pow((p - 33) / 7, 2)) * 1.0 + Math.exp(-Math.pow((p - 62) / 6, 2)) * 0.55 + 0.12 + 0.05 * Math.sin(p * 3);
+    const w = v * 230 * k;
+    const poc = Math.abs(p - 33.2) < 1.2;
+    g.fillStyle = poc ? 'rgba(245,158,11,0.85)' : 'rgba(96,165,250,0.35)';
+    g.fillRect(x - w, py(p) - 7, w, 14);
+  }
+}
+
+function sceneConfluence(t) {
+  const a = sceneAlpha(t, 24, 31.5);
+  g.save(); g.globalAlpha = a;
+  header('STEP 3', 'Everything must line up at the PRZ', 'Volume profile and key support/resistance must sit inside the PRZ, or there is no setup.');
+  drawGrid();
+  drawPattern(PIV[3].f + 0.06, true, false);
+  drawPRZ(1);
+  volumeProfile(ease(seg(t, 24.8, 26.5)));
+  const kp = seg(t, 26.3, 27);
+  if (kp > 0) { g.save(); g.globalAlpha *= kp; line(CH.x0, py(33.2), CH.x1, py(33.2), COL.gold, 2, [4, 4]);
+    text('POC', CH.x1 - 250, py(33.2) - 18, 18, COL.gold, 'left', '700'); g.restore(); }
+  const ks = seg(t, 27.4, 28.1);
+  if (ks > 0) { g.save(); g.globalAlpha *= ks; line(CH.x0, py(34.2), CH.x1, py(34.2), COL.red, 2);
+    text('Key S/R · prev-week low', px(0.08), py(34.2) - 18, 18, COL.red, 'left', '700'); g.restore(); }
+  // checklist
+  rrect(1000, 150, 240, 330, 14, COL.panel);
+  text('Checklist 08:00', 1025, 185, 20, COL.muted, 'left', '700');
+  const items = [['Harmonic', 24.6], ['PRZ', 25.2], ['Volume profile', 26.8], ['Key S/R', 28.3]];
+  items.forEach(([n, at], i) => { const y = 240 + i * 52; text(n, 1025, y, 21, COL.text); tick(1205, y, seg(t, at, at + 0.3)); });
+  const arm = seg(t, 29, 29.6);
+  if (arm > 0) { g.save(); g.globalAlpha *= arm; rrect(1015, 430, 210, 38, 19, COL.teal); text('SETUP ARMED', 1120, 449, 18, '#0b1220', 'center', '800'); g.restore(); }
+  g.restore();
+}
+
+// ---------- H1 candles ----------
+const HC = { x0: 70, x1: 960, y0: 150, y1: 470, p0: 28, p1: 50 };
+const hy = p => HC.y1 - (p - HC.p0) / (HC.p1 - HC.p0) * (HC.y1 - HC.y0);
+const CANDLES = (() => {
+  const out = []; let p = 46;
+  const target = [45.5, 45, 44.2, 44.6, 43.5, 42.8, 43.1, 42, 41.2, 41.6, 40.4, 39.6, 39.9, 38.7, 37.9, 38.3, 37.1, 36.2, 36.6, 35.4, 34.6, 35.1, 33.9, 33.2];
+  target.forEach((c, i) => { const o = p; const hi = Math.max(o, c) + 0.35 + 0.25 * Math.abs(Math.sin(i * 7)); const lo = Math.min(o, c) - 0.35 - 0.25 * Math.abs(Math.cos(i * 5));
+    out.push({ o, c, h: hi, l: lo }); p = c; });
+  out.push({ o: 33.2, c: 34.6, h: 34.9, l: 31.6, pin: true });
+  return out;
+})();
+const RSI_V = [55, 52, 48, 50, 45, 42, 44, 38, 33, 36, 30, 27, 30, 33, 31, 34, 32, 30, 33, 34, 32, 35, 33, 31, 36];
+function drawCandles(n, xStep = 34) {
+  for (let i = 0; i < n && i < CANDLES.length; i++) {
+    const c = CANDLES[i], x = HC.x0 + 20 + i * xStep, up = c.c >= c.o;
+    const col = c.pin ? COL.gold : (up ? COL.green : COL.red);
+    line(x, hy(c.h), x, hy(c.l), col, 2);
+    g.fillStyle = col; g.fillRect(x - 10, hy(Math.max(c.o, c.c)), 20, Math.max(2, Math.abs(hy(c.o) - hy(c.c))));
+  }
+}
+function drawRSI(n, k) {
+  const y0 = 510, y1 = 650;
+  rrect(HC.x0 - 20, y0 - 15, HC.x1 - HC.x0 + 40, y1 - y0 + 30, 14, COL.panel);
+  const ry = v => y1 - (v - 20) / 50 * (y1 - y0);
+  line(HC.x0, ry(40), HC.x1, ry(40), COL.grid, 1, [4, 4]);
+  text('RSI(14) H1', HC.x0, y0 + 2, 16, COL.muted, 'left', '700');
+  g.beginPath();
+  for (let i = 0; i < n && i < RSI_V.length; i++) { const x = HC.x0 + 20 + i * 34; i ? g.lineTo(x, ry(RSI_V[i])) : g.moveTo(x, ry(RSI_V[i])); }
+  g.strokeStyle = COL.purple; g.lineWidth = 2.5; g.stroke();
+  if (k > 0) { g.save(); g.globalAlpha *= k;
+    line(HC.x0 + 20 + 11 * 34, ry(27), HC.x0 + 20 + 23 * 34, ry(31), COL.green, 3);
+    line(HC.x0 + 20 + 11 * 34, hy(CANDLES[11].l), HC.x0 + 20 + 24 * 34, hy(CANDLES[24].l), COL.green, 3);
+    text('Bullish divergence', HC.x0 + 20 + 14 * 34, ry(27) + 22, 16, COL.green, 'left', '700'); g.restore(); }
+}
+function hPRZ() {
+  g.fillStyle = 'rgba(167,139,250,0.20)'; g.fillRect(HC.x0, hy(35), HC.x1 - HC.x0, hy(31) - hy(35));
+  line(HC.x0, hy(35), HC.x1, hy(35), COL.purple, 1.5); line(HC.x0, hy(31), HC.x1, hy(31), COL.purple, 1.5);
+  text('PRZ', HC.x0 + 10, hy(33), 18, COL.purple, 'left', '700');
+}
+
+function sceneEntry(t) {
+  const a = sceneAlpha(t, 31, 41.5);
+  g.save(); g.globalAlpha = a;
+  header('STEP 4', 'Price reaches the PRZ: confirm on H1, then enter', 'Pin bar, engulfing candle or structure break, plus RSI divergence or an RSI extreme.');
+  rrect(HC.x0 - 20, HC.y0 - 20, HC.x1 - HC.x0 + 40, HC.y1 - HC.y0 + 40, 14, COL.panel);
+  hPRZ();
+  const n = Math.floor(lerp(0, CANDLES.length, seg(t, 31.6, 36.5)));
+  drawCandles(n);
+  drawRSI(n, seg(t, 37.3, 38));
+  rrect(1000, 150, 240, 330, 14, COL.panel);
+  text('H1 entry check', 1025, 185, 20, COL.muted, 'left', '700');
+  const items = [['In PRZ', 35.6], ['Pin bar', 36.9], ['RSI', 37.9], ['Risk check', 38.5]];
+  items.forEach(([nm, at], i) => { const y = 240 + i * 52; text(nm, 1025, y, 21, COL.text); tick(1205, y, seg(t, at, at + 0.3)); });
+  const e = seg(t, 39, 39.6);
+  if (e > 0) {
+    g.save(); g.globalAlpha *= e;
+    line(HC.x0, hy(34.6), HC.x1, hy(34.6), COL.text, 2); text('ENTRY', HC.x0 + 60, hy(34.6) - 12, 16, COL.text, 'left', '700');
+    line(HC.x0, hy(30.4), HC.x1, hy(30.4), COL.red, 2); text('SL', HC.x0 + 10, hy(30.4) + 14, 16, COL.red, 'left', '700');
+    rrect(1015, 430, 210, 38, 19, COL.green); text('BUY  0.50% risk', 1120, 449, 18, '#0b1220', 'center', '800');
+    g.restore();
+  }
+  g.restore();
+}
+
+// ---------- trade management ----------
+function scenePrice(f) { // f 0..1 -> price from entry to TP3 with pullbacks
+  const k = [[0, 34.6], [0.22, 38.9], [0.32, 37.4], [0.55, 42.9], [0.65, 41.4], [0.88, 46.8], [1, 47.2]];
+  for (let i = 0; i < k.length - 1; i++) if (f <= k[i + 1][0]) {
+    const s = (f - k[i][0]) / (k[i + 1][0] - k[i][0]);
+    return lerp(k[i][1], k[i + 1][1], s) + 0.25 * Math.sin(f * 90) * Math.sin(s * Math.PI);
+  }
+  return 47.2;
+}
+function sceneManage(t) {
+  const a = sceneAlpha(t, 41, 51.5);
+  g.save(); g.globalAlpha = a;
+  header('STEP 5', 'Manage the trade: lock in profit step by step', 'TP1: SL moves to entry.  TP2: SL moves to TP1.  After that a trailing stop follows price.');
+  const M = { x0: 70, x1: 960, y0: 150, y1: 640, p0: 28, p1: 50 };
+  const my = p => M.y1 - (p - M.p0) / (M.p1 - M.p0) * (M.y1 - M.y0);
+  rrect(M.x0 - 20, M.y0 - 20, M.x1 - M.x0 + 40, M.y1 - M.y0 + 40, 14, COL.panel);
+  const f = ease(seg(t, 41.6, 50.2));
+  const ENTRY = 34.6, R = 4.2, TP = [ENTRY + R, ENTRY + 2 * R, ENTRY + 3 * R];
+  // levels
+  [['TP1 1R', TP[0], COL.teal], ['TP2 2R', TP[1], COL.teal], ['TP3 3R', TP[2], COL.green]].forEach(([n, p, c]) => {
+    line(M.x0, my(p), M.x1, my(p), c, 1.5, [6, 5]); text(n, M.x0 + 6, my(p) - 13, 15, c, 'left', '700'); });
+  line(M.x0, my(ENTRY), M.x1, my(ENTRY), COL.muted, 1.5); text('Entry', M.x1 - 50, my(ENTRY) + 14, 15, COL.muted, 'left', '700');
+  // price path + SL path
+  let stage = 0, sl = ENTRY - R, maxP = ENTRY, slPts = [];
+  g.beginPath();
+  for (let s = 0; s <= f; s += 0.002) {
+    const p = scenePrice(s), x = lerp(M.x0, M.x1 - 40, s);
+    s === 0 ? g.moveTo(x, my(p)) : g.lineTo(x, my(p));
+    maxP = Math.max(maxP, p);
+    if (stage === 0 && p >= TP[0]) { stage = 1; sl = ENTRY; }
+    if (stage === 1 && p >= TP[1]) { stage = 2; sl = TP[0]; }
+    if (stage === 2) sl = Math.max(sl, maxP - 2.6);
+    slPts.push([x, my(sl)]);
+  }
+  g.strokeStyle = COL.blue; g.lineWidth = 3; g.stroke();
+  g.beginPath(); slPts.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y));
+  g.strokeStyle = COL.red; g.lineWidth = 3; g.stroke();
+  if (slPts.length) { const [x, y] = slPts[slPts.length - 1]; text('SL', x + 8, y + 14, 15, COL.red, 'left', '700'); }
+  // side panel
+  rrect(1000, 150, 240, 490, 14, COL.panel);
+  text('Position', 1025, 185, 20, COL.muted, 'left', '700');
+  const done = f >= 0.999;
+  const size = done ? 0 : stage === 0 ? 100 : stage === 1 ? 60 : 30;
+  rrect(1025, 215, 190, 26, 8, COL.grid); rrect(1025, 215, 190 * size / 100, 26, 8, COL.teal);
+  text(done ? 'closed at TP3' : `${size}% open`, 1120, 260, 17, COL.text, 'center', '600');
+  const ev = [['TP1 hit: 40% closed', stage >= 1], ['SL -> entry (no risk)', stage >= 1], ['TP2 hit: 30% closed', stage >= 2],
+              ['SL -> TP1', stage >= 2], ['Trailing stop on', stage >= 2], ['TP3: final 30% closed', done]];
+  ev.forEach(([s, on], i) => { const y = 310 + i * 50; g.save(); g.globalAlpha *= on ? 1 : 0.25;
+    text(s, 1025, y, 16, on ? COL.text : COL.muted, 'left', on ? '600' : '400'); g.restore(); });
+  g.restore();
+}
+
+function sceneRisk(t) {
+  const a = sceneAlpha(t, 51, 61.5);
+  g.save(); g.globalAlpha = a;
+  header('STEP 6', 'Prop-firm risk rules (FTMO 2-step style)', 'Example: $10,000 account (the minimum balance the EA accepts).');
+  const prof = [['LOW', '0.25%', '$25'], ['MEDIUM', '0.50%', '$50'], ['HIGH', '0.75%', '$75']];
+  const sel = Math.min(2, Math.floor(seg(t, 51.8, 54.8) * 3));
+  prof.forEach(([n, p, d], i) => {
+    const x = 60 + i * 250, on = i === sel, k = ease(seg(t, 51.4 + i * 0.25, 52 + i * 0.25));
+    g.save(); g.globalAlpha *= k;
+    rrect(x, 150, 225, 130, 14, on ? '#0f2a2a' : COL.panel, on ? COL.teal : COL.grid);
+    text(n, x + 112, 180, 18, on ? COL.teal : COL.muted, 'center', '800');
+    text(p, x + 112, 222, 36, COL.text, 'center', '800');
+    text(`max ${d} per trade`, x + 112, 258, 16, COL.muted, 'center');
+    g.restore();
+  });
+  // equity ladder
+  const L = { x: 880, y0: 150, y1: 640, v0: 8800, v1: 11200 };
+  const ly = v => L.y1 - (v - L.v0) / (L.v1 - L.v0) * (L.y1 - L.y0);
+  rrect(L.x - 20, L.y0 - 10, 380, L.y1 - L.y0 + 20, 14, COL.panel);
+  const lv = [[11000, 'Phase 1 target +10%', COL.green], [10500, 'Phase 2 target +5%', COL.green], [10000, 'Start $10,000', COL.text],
+              [9600, 'EA daily guard (4%)', COL.gold], [9500, 'Max daily loss 5%', COL.red], [9100, 'EA max-loss guard (9%)', COL.gold], [9000, 'Max loss 10%', COL.red]];
+  lv.forEach(([v, n, c], i) => { const k = seg(t, 52.5 + i * 0.35, 53 + i * 0.35); if (k <= 0) return; g.save(); g.globalAlpha *= k;
+    line(L.x, ly(v), L.x + 70, ly(v), c, 3); text(`$${v.toLocaleString('en-US')}`, L.x + 80, ly(v), 16, c, 'left', '700');
+    text(n, L.x + 170, ly(v), 15, COL.text); g.restore(); });
+  // equity marker wobble
+  const eq = 10000 + 260 * Math.sin((t - 52) * 1.3) - 120 * Math.sin((t - 52) * 3.1);
+  g.beginPath(); g.arc(L.x + 35, ly(eq), 9, 0, Math.PI * 2); g.fillStyle = COL.blue; g.fill();
+  // rules
+  const rules = ['Daily loss counted from the day start (midnight Prague time)', 'Max loss: equity never below 90% of the start balance',
+                 'EA stops trading 1% before either limit is reached', 'Before every trade: if ALL stops were hit, both limits must still hold',
+                 'Commission included when sizing the trade', 'Profit target reached: no new trades'];
+  rules.forEach((r, i) => { const k = seg(t, 54.5 + i * 0.8, 55.1 + i * 0.8); if (k <= 0) return; g.save(); g.globalAlpha *= k;
+    tick(80, 330 + i * 50, 1, COL.teal); text(r, 105, 330 + i * 50, 18, COL.text); g.restore(); });
+  g.restore();
+}
+
+function sceneEnd(t) {
+  const a = seg(t, 61, 61.8);
+  g.save(); g.globalAlpha = a;
+  text('08:00 analysis  →  everything lines up  →  H1 entry  →  managed exit', W / 2, 250, 28, COL.text, 'center', '700');
+  const steps = ['Backtest', 'Demo', 'Live'];
+  steps.forEach((s, i) => { const k = ease(seg(t, 62 + i * 0.4, 62.6 + i * 0.4)); g.save(); g.globalAlpha *= k;
+    rrect(W / 2 - 330 + i * 230, 330, 200, 70, 35, COL.panel, COL.teal); text(s, W / 2 - 230 + i * 230, 365, 26, COL.text, 'center', '700');
+    if (i < 2) text('→', W / 2 - 115 + i * 230, 365, 30, COL.teal, 'center', '700'); g.restore(); });
+  text('No strategy guarantees profit. Test thoroughly before trading real money.', W / 2, 480, 20, COL.muted, 'center');
+  g.restore();
+}
+
+function render(t) {
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.globalAlpha = 1; g.fillStyle = COL.bg; g.fillRect(0, 0, W, H);
+  if (t < 5.5) sceneTitle(t);
+  if (t >= 5 && t < 12.5) sceneClock(t);
+  if (t >= 12 && t < 24.5) sceneHarmonic(t);
+  if (t >= 24 && t < 31.5) sceneConfluence(t);
+  if (t >= 31 && t < 41.5) sceneEntry(t);
+  if (t >= 41 && t < 51.5) sceneManage(t);
+  if (t >= 51 && t < 61.5) sceneRisk(t);
+  if (t >= 61) sceneEnd(t);
+  // progress bar
+  g.globalAlpha = 1; g.fillStyle = COL.grid; g.fillRect(0, H - 4, W, 4);
+  g.fillStyle = COL.teal; g.fillRect(0, H - 4, W * clamp(t / DURATION), 4);
+}
+window.render = render;
+window.DURATION = DURATION;
+
+if (!window.__recording) {
+  const start = performance.now();
+  (function loop() { render(((performance.now() - start) / 1000) % DURATION); requestAnimationFrame(loop); })();
+}
+</script>
+</body>
+</html>
