@@ -40,6 +40,19 @@ enum ENUM_CHALLENGE_PHASE
    PHASE_FUNDED = 2   // Funded - no profit target
   };
 
+enum ENUM_SCAN_SCHEDULE
+  {
+   SCAN_EVERY_H4   = 0, // Every new H4 bar, 24 hours a day
+   SCAN_DAILY_UK   = 1  // Once a day at the UK analysis time
+  };
+
+enum ENUM_CONFLUENCE
+  {
+   CONF_ANY  = 0,       // Volume profile OR support/resistance
+   CONF_BOTH = 1,       // Volume profile AND support/resistance
+   CONF_NONE = 2        // No confluence filter
+  };
+
 enum ENUM_SERVER_TZ
   {
    TZ_AUTO   = 0,     // Auto (live); falls back to US-DST mode in the tester
@@ -77,11 +90,12 @@ input int    MaxOpenTrades           = 2;       // All symbols
 input int    MaxTradesPerSymbol      = 1;
 input int    MaxTradesPerDay         = 2;       // New trades per prop-firm day
 
-input group "=== Schedule (UK time) ==="
-input int    AnalysisHourUK          = 8;
-input int    AnalysisMinuteUK        = 0;
-input int    AnalysisGraceMinutes    = 30;      // Run if the terminal starts up to N minutes late
-input int    SetupValidHours         = 24;      // 08:00 setups can trigger until the next analysis
+input group "=== Schedule ==="
+input ENUM_SCAN_SCHEDULE ScanSchedule = SCAN_EVERY_H4; // When D1/H4 analysis runs
+input int    AnalysisHourUK          = 8;       // Daily mode only
+input int    AnalysisMinuteUK        = 0;       // Daily mode only
+input int    AnalysisGraceMinutes    = 30;      // Daily mode: run if the terminal starts up to N minutes late
+input int    SetupValidHours         = 0;       // 0 = setup lives until the pattern expires; >0 caps it
 input ENUM_SERVER_TZ ServerTimeMode  = TZ_AUTO;
 input int    ServerUTCOffsetWinter   = 2;       // Used by fixed / US-DST modes (and always in the tester)
 input int    ServerUTCOffsetSummer   = 3;
@@ -103,8 +117,11 @@ input bool   EnableButterfly         = true;
 input bool   EnableShark             = true;
 input bool   EnableCypher            = true;
 
+input group "=== Confluence ==="
+input ENUM_CONFLUENCE ConfluenceMode = CONF_ANY; // What must line up with the PRZ
+
 input group "=== Volume profile ==="
-input bool   UseVolumeProfile        = true;    // PRZ must contain POC / VAH / VAL / HVN
+input bool   UseVolumeProfile        = true;    // Volume profile (POC / VAH / VAL / HVN) counts as confluence
 input int    VPLookbackD1            = 120;     // D1 bars for the D1-pattern profile
 input int    VPLookbackH4            = 180;     // H4 bars for the H4-pattern profile
 input int    VPBins                  = 60;
@@ -113,7 +130,7 @@ input double HVNThreshold            = 1.5;     // HVN = bin volume >= this x av
 input double ConfluenceATR           = 0.25;    // PRZ widened by this x ATR(pattern TF) for confluence
 
 input group "=== Support / resistance ==="
-input bool   UseSupportResistance    = true;    // PRZ must contain a key S/R level
+input bool   UseSupportResistance    = true;    // Key S/R level counts as confluence
 input double SRClusterATR            = 0.25;    // Pivots within this x ATR(D1) form one level
 input int    SRMinTouches            = 2;
 input bool   SRIncludePrevDayWeek    = true;    // Previous day / week high & low are key levels
@@ -657,7 +674,8 @@ class CSymbolContext
 public:
    string             sym;
    int                hAtrD1, hAtrH4, hAtrH1, hRsi;
-   datetime           lastH1;
+   datetime           lastH1, lastH4;
+   string             knownIds[];
    CSwingDetector     swD1, swH4;
    CVolumeProfile     vpD1, vpH4;
    CSupportResistance sr;
@@ -671,8 +689,27 @@ public:
                      CSymbolContext()
      {
       hAtrD1 = hAtrH4 = hAtrH1 = hRsi = INVALID_HANDLE;
-      lastH1 = 0; pendingPrzFar = 0.0; newsCheckTime = 0; newsBlocked = false;
-      newsWhy = ""; report = "awaiting 08:00 UK analysis";
+      lastH1 = 0; lastH4 = 0; pendingPrzFar = 0.0; newsCheckTime = 0; newsBlocked = false;
+      newsWhy = ""; report = "awaiting first analysis";
+     }
+
+   bool              IsKnown(const string id) const
+     {
+      for(int i = 0; i < ArraySize(knownIds); i++)
+         if(knownIds[i] == id) return true;
+      return false;
+     }
+
+   void              Remember(const string id)
+     {
+      int n = ArraySize(knownIds);
+      if(n >= 500)
+        {
+         for(int i = 1; i < n; i++) knownIds[i - 1] = knownIds[i];
+         n--;
+        }
+      ArrayResize(knownIds, n + 1);
+      knownIds[n] = id;
      }
 
                     ~CSymbolContext()
@@ -1416,14 +1453,24 @@ void ScanTimeframe(CSymbolContext *ctx, const ENUM_TIMEFRAMES tf, SPattern &setu
 
    SPattern found[];
    int n = g_engine.FindPatterns(ctx.sym, tf, sw.swings, found);
-   datetime validUntil = ServerNow() + SetupValidHours * 3600;
+   bool continuous = (ScanSchedule == SCAN_EVERY_H4);
    for(int i = 0; i < n; i++)
      {
+      //--- continuous mode: each pattern is evaluated once, when it first appears
+      if(continuous)
+        {
+         if(ctx.IsKnown(found[i].id)) continue;
+         ctx.Remember(found[i].id);
+        }
       seen++;
       string tag = PatternText(ctx.sym, found[i]);
       if(GlobalVariableCheck(TradedGv(found[i].id))) { LogV("  already traded: " + tag); continue; }
       found[i].invBuf = InvalidationATRMult * atr;
-      if(validUntil < found[i].expiry) found[i].expiry = validUntil;
+      if(SetupValidHours > 0)
+        {
+         datetime validUntil = ServerNow() + SetupValidHours * 3600;
+         if(validUntil < found[i].expiry) found[i].expiry = validUntil;
+        }
       if(ServerNow() > found[i].expiry) { LogV("  expired: " + tag); continue; }
 
       int shiftC = iBarShift(ctx.sym, tf, found[i].tC, false);
@@ -1443,14 +1490,16 @@ void ScanTimeframe(CSymbolContext *ctx, const ENUM_TIMEFRAMES tf, SPattern &setu
       string why = "";
       if(!InitTouchState(ctx, found[i], why)) { LogV("  invalid (" + why + "): " + tag); continue; }
 
-      //--- confluence: PRZ must line up with volume profile AND key S/R
+      //--- confluence: PRZ must line up with volume profile and/or key S/R (ConfluenceMode)
       double tol = ConfluenceATR * atr;
       double zLo = found[i].przLow - tol, zHi = found[i].przHigh + tol;
       string vpWhat = "-", srWhat = "-";
-      if(UseVolumeProfile && !vp.Confluence(ctx.sym, zLo, zHi, vpWhat))
-        { LogV("  no volume-profile confluence: " + tag); continue; }
-      if(UseSupportResistance && !ctx.sr.Confluence(ctx.sym, zLo, zHi, srWhat))
-        { LogV("  no S/R confluence: " + tag); continue; }
+      bool vpOk = UseVolumeProfile && vp.Confluence(ctx.sym, zLo, zHi, vpWhat);
+      bool srOk = UseSupportResistance && ctx.sr.Confluence(ctx.sym, zLo, zHi, srWhat);
+      if(ConfluenceMode == CONF_BOTH && !(vpOk && srOk))
+        { LogV("  needs volume profile AND S/R (vp " + (vpOk ? "yes" : "no") + ", S/R " + (srOk ? "yes" : "no") + "): " + tag); continue; }
+      if(ConfluenceMode == CONF_ANY && !(vpOk || srOk))
+        { LogV("  no volume-profile or S/R confluence: " + tag); continue; }
       found[i].confluence = vpWhat + " | " + srWhat;
 
       int k = ArraySize(setups);
@@ -1480,8 +1529,19 @@ void AnalyseSymbol(CSymbolContext *ctx)
    ScanTimeframe(ctx, PERIOD_D1, setups, seen);
    ScanTimeframe(ctx, PERIOD_H4, setups, seen);
 
-   ArrayResize(ctx.pats, ArraySize(setups));          // today's setups replace yesterday's
-   for(int i = 0; i < ArraySize(setups); i++) ctx.pats[i] = setups[i];
+   if(ScanSchedule == SCAN_DAILY_UK)
+      ArrayResize(ctx.pats, 0);                       // daily mode: today's setups replace yesterday's
+   for(int i = 0; i < ArraySize(setups); i++)         // continuous mode: new setups join the live list
+     {
+      int k = ArraySize(ctx.pats);
+      ArrayResize(ctx.pats, k + 1);
+      ctx.pats[k] = setups[i];
+     }
+   if(ScanSchedule == SCAN_EVERY_H4 && ArraySize(setups) == 0)
+     {
+      ctx.report = IntegerToString(ArraySize(ctx.pats)) + " setup(s) live";
+      return;                                         // keep the log quiet on bars with nothing new
+     }
 
    Log("ANALYSIS " + ctx.sym + ": POC(D1) " + Px(ctx.sym, ctx.vpD1.poc) + " VA(D1) " + Px(ctx.sym, ctx.vpD1.val) + "-" +
        Px(ctx.sym, ctx.vpD1.vah) + ", " + IntegerToString(ArraySize(ctx.sr.levels)) + " S/R levels, " +
@@ -1489,19 +1549,32 @@ void AnalyseSymbol(CSymbolContext *ctx)
    for(int i = 0; i < ArraySize(setups); i++)
       Log("  SETUP: " + PatternText(ctx.sym, setups[i]) + " | " + setups[i].confluence +
           (setups[i].touched ? " | PRZ already reached" : "") + " | valid until " + TimeToString(setups[i].expiry));
-   ctx.report = (ArraySize(setups) == 0) ? "no aligned setup today" :
-                IntegerToString(ArraySize(setups)) + " setup(s) armed";
+   ctx.report = (ArraySize(ctx.pats) == 0) ? "no aligned setup" :
+                IntegerToString(ArraySize(ctx.pats)) + " setup(s) live";
   }
 
 void RunAnalysis()
   {
-   Log("=== 08:00 UK ANALYSIS (" + TimeToString(UkTime(UtcNow()), TIME_DATE | TIME_MINUTES) + " UK) ===");
+   Log("=== DAILY UK ANALYSIS (" + TimeToString(UkTime(UtcNow()), TIME_DATE | TIME_MINUTES) + " UK) ===");
    for(int i = 0; i < ArraySize(g_ctx); i++)
       if(g_ctx[i] != NULL) AnalyseSymbol(g_ctx[i]);
   }
 
 void CheckSchedule()
   {
+   if(ScanSchedule == SCAN_EVERY_H4)
+     {
+      //--- 24h mode: analyse a symbol whenever a new H4 bar opens (D1 is re-read at the same time)
+      for(int i = 0; i < ArraySize(g_ctx); i++)
+        {
+         CSymbolContext *c = g_ctx[i];
+         datetime t = iTime(c.sym, PERIOD_H4, 0);
+         if(t == 0 || t == c.lastH4) continue;
+         c.lastH4 = t;
+         AnalyseSymbol(c);
+        }
+      return;
+     }
    datetime uk = UkTime(UtcNow());
    MqlDateTime s;
    TimeToStruct(uk, s);
